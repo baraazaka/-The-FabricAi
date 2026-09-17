@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:hive_flutter/hive_flutter.dart'; // 🔴 أضفنا استدعاء مكتبة Hive هنا
+import 'package:hive_flutter/hive_flutter.dart';
+import 'package:firebase_core/firebase_core.dart';
 
+import 'screens/splash_screen.dart'; // 🟢 استدعاء شاشة الفلاش الجديدة
 import 'screens/signup_screen.dart';
 import 'screens/login_screen.dart';
 import 'screens/dashboard.dart';
@@ -13,9 +15,10 @@ import 'home.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // 🔴 هذان السطران هما الحل السحري للشاشة الرمادية
+  await Firebase.initializeApp();
+
   await Hive.initFlutter();
-  await Hive.openBox('fabricBox'); // نفتح الصندوق قبل تشغيل التطبيق
+  await Hive.openBox('fabricBox');
 
   runApp(const MyApp());
 }
@@ -43,9 +46,12 @@ class MyApp extends StatelessWidget {
         ),
       ),
 
-      initialRoute: '/login',
+      // 🟢 تعديل أول مسار يفتحه التطبيق ليصبح شاشة الفلاش
+      initialRoute: '/',
 
       routes: {
+        '/': (context) =>
+            const SplashScreen(), // 🟢 ربط مسار البداية بشاشة الفلاش
         '/signup': (context) => const SignUpScreen(),
         '/login': (context) => const LoginScreen(),
         '/home': (context) => const HomePage(),

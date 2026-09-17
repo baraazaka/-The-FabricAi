@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart'; // 🟢 استدعاء مكتبة الفايربيس
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -12,6 +13,9 @@ class _LoginScreenState extends State<LoginScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   bool _isPasswordVisible = false;
+  bool _isLoading = false; // 🟢 حالة للتحكم بمؤشر التحميل
+
+  final FirebaseAuth _auth = FirebaseAuth.instance; // 🟢 أخذ نسخة من الفايربيس
 
   @override
   void dispose() {
@@ -20,20 +24,109 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  void _login() {
-
+  // 🟢 دالة تسجيل الدخول الفعلي
+  void _login() async {
     String email = _emailController.text.trim();
     String password = _passwordController.text.trim();
-    
+
     if (email.isEmpty || password.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Please fill all fields')));
+      return;
+    }
+
+    setState(() {
+      _isLoading = true;
+    });
+
+    try {
+      // 1. محاولة تسجيل الدخول
+      UserCredential userCredential = await _auth.signInWithEmailAndPassword(
+        email: email,
+        password: password,
+      );
+
+      // 2. التحقق مما إذا كان البريد الإلكتروني مفعلاً
+      if (userCredential.user != null && !userCredential.user!.emailVerified) {
+        // إذا لم يكن مفعلاً، نقوم بتسجيل خروجه فوراً ونخبره بالسبب
+        await _auth.signOut();
+
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Please verify your email before logging in. Check your inbox.',
+              ),
+              backgroundColor: Colors.orange,
+            ),
+          );
+        }
+        return; // إيقاف الدالة وعدم توجيهه لصفحة Home
+      }
+
+      // 3. إذا كان مفعلاً، يتم توجيهه لصفحة الـ Home
+      if (mounted) {
+        Navigator.pushReplacementNamed(context, '/home');
+      }
+    } on FirebaseAuthException catch (e) {
+      String errorMessage = 'An error occurred. Please try again.';
+
+      if (e.code == 'user-not-found' ||
+          e.code == 'wrong-password' ||
+          e.code == 'invalid-credential') {
+        errorMessage = 'Invalid email or password.';
+      } else if (e.code == 'invalid-email') {
+        errorMessage = 'The email address is invalid.';
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(errorMessage)));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(e.toString())));
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+    }
+  }
+
+  // 🟢 دالة استعادة كلمة المرور وإرسال بريد الكتروني للمستخدم
+  void _forgotPassword() async {
+    String email = _emailController.text.trim();
+
+    if (email.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please fill all fields')),
+        const SnackBar(content: Text('Please enter your email address first')),
       );
       return;
     }
-    
-   
-    Navigator.pushReplacementNamed(context, '/home');
+
+    try {
+      await _auth.sendPasswordResetEmail(email: email);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Password reset link sent to your email.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(e.toString())));
+      }
+    }
   }
 
   @override
@@ -47,7 +140,7 @@ class _LoginScreenState extends State<LoginScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const SizedBox(height: 40),
-              
+
               // Logo
               Center(
                 child: Column(
@@ -77,29 +170,23 @@ class _LoginScreenState extends State<LoginScreen> {
                   ],
                 ),
               ),
-              
+
               const SizedBox(height: 40),
-              
+
               const Text(
                 "Welcome Back!",
-                style: TextStyle(
-                  fontSize: 28,
-                  fontWeight: FontWeight.bold,
-                ),
+                style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
               ),
-              
+
               const SizedBox(height: 8),
-              
+
               const Text(
                 "Login to continue fabric inspection",
-                style: TextStyle(
-                  color: Colors.grey,
-                  fontSize: 16,
-                ),
+                style: TextStyle(color: Colors.grey, fontSize: 16),
               ),
-              
+
               const SizedBox(height: 30),
-              
+
               // Email Field
               TextField(
                 controller: _emailController,
@@ -119,9 +206,9 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 ),
               ),
-              
+
               const SizedBox(height: 16),
-              
+
               // Password Field
               TextField(
                 controller: _passwordController,
@@ -153,33 +240,31 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 ),
               ),
-              
+
               const SizedBox(height: 10),
-              
-              // Forgot Password
+
+              // Forgot Password Button
               Align(
                 alignment: Alignment.centerRight,
                 child: TextButton(
-                  onPressed: () {
-                   
-                  },
+                  onPressed: _forgotPassword, // 🟢 ربط استعادة كلمة المرور
                   child: const Text(
                     "Forgot Password?",
-                    style: TextStyle(
-                      color: Color(0xFFE91E63),
-                    ),
+                    style: TextStyle(color: Color(0xFFE91E63)),
                   ),
                 ),
               ),
-              
+
               const SizedBox(height: 20),
-              
+
               // Sign In Button
               SizedBox(
                 width: double.infinity,
                 height: 55,
                 child: ElevatedButton(
-                  onPressed: _login,
+                  onPressed: _isLoading
+                      ? null
+                      : _login, // 🟢 تعطيل الزر أثناء التحميل
                   style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xFFE91E63),
                     foregroundColor: Colors.white,
@@ -188,26 +273,33 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                     elevation: 0,
                   ),
-                  child: const Text(
-                    "Sign In",
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                  child: _isLoading
+                      ? const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(
+                            color: Colors.white,
+                            strokeWidth: 2.5,
+                          ),
+                        )
+                      : const Text(
+                          "Sign In",
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                 ),
               ),
-              
+
               const SizedBox(height: 20),
-              
+
+              // SignUp Navigation Link
               Center(
                 child: RichText(
                   text: TextSpan(
                     text: "Don't have an account? ",
-                    style: const TextStyle(
-                      color: Colors.black87,
-                      fontSize: 15,
-                    ),
+                    style: const TextStyle(color: Colors.black87, fontSize: 15),
                     children: [
                       TextSpan(
                         text: "Create Account",
@@ -224,7 +316,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 ),
               ),
-              
+
               const SizedBox(height: 20),
             ],
           ),

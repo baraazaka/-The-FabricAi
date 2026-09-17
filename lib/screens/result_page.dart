@@ -7,17 +7,15 @@ import 'package:hive/hive.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image_cropper/image_cropper.dart';
 import 'package:camera/camera.dart';
-import 'package:path_provider/path_provider.dart'; // استيراد مطلوب لحفظ صورة الباي مؤقتاً
-import 'package:http/http.dart'
-    as http; // استيراد مطلوب للتواصل مع سيرفر الرازبري باي
+import 'package:path_provider/path_provider.dart';
+import 'package:http/http.dart' as http;
 
 import 'package:fabric_ai/screens/models/fabric_item.dart';
 import 'package:fabric_ai/screens/widgets/scan_mode_selector.dart';
 import 'package:fabric_ai/screens/widgets/fabric_image_preview.dart';
 import 'package:fabric_ai/screens/widgets/fabric_items_list.dart';
 import 'package:fabric_ai/services/fabric_api_service.dart';
-import 'package:fabric_ai/screens/retraining_pool_page.dart'; // 👈 استدعاء صفحة الأخطاء الجديدة
-import 'package:path_provider/path_provider.dart'; // تأكدي من وجودها لحفظ الصور
+import 'package:fabric_ai/screens/retraining_pool_page.dart';
 
 enum ScanMode { defect, fabricType, authenticity }
 
@@ -45,8 +43,14 @@ class _ResultPageState extends State<ResultPage> {
   List<FabricItem> fabricItems = [];
   Map<String, dynamic>? finalResultToReturn;
 
+  // متغيرات مخصصة لحفظ تفاصيل نوع القماش المطور
+  Map<String, dynamic>? _fabricTypeDetails;
+
+  // متغيرات مخصصة لحفظ تفاصيل فحص جودة وأصالة القماش
   String? _authenticityVerdict;
   String? _authenticityExplanation;
+  int? _authenticityScore;
+  List<String> _authenticityIndicators = [];
 
   final TextEditingController _nameController = TextEditingController();
 
@@ -110,8 +114,11 @@ class _ResultPageState extends State<ResultPage> {
         finalResultToReturn = null;
         fabricItems.clear();
         predictionsList.clear();
+        _fabricTypeDetails = null;
         _authenticityVerdict = null;
         _authenticityExplanation = null;
+        _authenticityScore = null;
+        _authenticityIndicators.clear();
       });
 
       double userConfidence = Hive.box(
@@ -155,13 +162,14 @@ class _ResultPageState extends State<ResultPage> {
     }
   }
 
-  // 🎥 الدالة الهندسية المبتكرة لالتقاط الصورة وسحبها بالكامل من كاميرا الرازبري باي للتحليل
   Future<void> _scanImageFromPi() async {
-    // 💡 رقم الـ IP الخاص بالرازبري باي (تأكدي من تعديله غداً ليتطابق مع الـ IP الذي يعطيكِ إياه تطبيق Fing عند ربطه بنقطة الاتصال Hotspot)
-    String piIp = "abood.local";
+    String piIp = Hive.box(
+      'fabricBox',
+    ).get('piIp', defaultValue: '192.168.1.197');
 
     String captureUrl = "http://$piIp:5000/capture";
-    String imageUrl = "http://$piIp:5000/image";
+    String imageUrl =
+        "http://$piIp:5000/image?time=${DateTime.now().millisecondsSinceEpoch}";
 
     setState(() {
       isLoading = true;
@@ -171,129 +179,38 @@ class _ResultPageState extends State<ResultPage> {
       _nameController.clear();
       _showBoundingBoxes = false;
       _isMistakeReported = false;
+      _fabricTypeDetails = null;
       _authenticityVerdict = null;
       _authenticityExplanation = null;
+      _authenticityScore = null;
+      _authenticityIndicators.clear();
     });
 
     try {
-      // 1. إرسال أمر الالتقاط صامتاً للرازبري باي عبر الشبكة
       final captureResponse = await http
           .get(Uri.parse(captureUrl))
           .timeout(const Duration(seconds: 15));
       if (captureResponse.statusCode == 200) {
         var data = jsonDecode(captureResponse.body);
         if (data['status'] == 'success') {
-          // 2. سحب الصورة وتحميل بايتات الملف فوراً للهاتف
           final imgResponse = await http
               .get(Uri.parse(imageUrl))
               .timeout(const Duration(seconds: 15));
           if (imgResponse.statusCode == 200) {
-            // 3. حفظ بايتات الصورة كملف مؤقت داخل مساحة تخزين الهاتف ليعامل كصورة عادية
             final tempDir = await getTemporaryDirectory();
-            final file = File('${tempDir.path}/pi_captured_fabric.jpg');
+            final file = File(
+              '${tempDir.path}/pi_captured_fabric_${DateTime.now().millisecondsSinceEpoch}.jpg',
+            );
             await file.writeAsBytes(imgResponse.bodyBytes);
 
             setState(() {
-              _selectedImage =
-                  file; // وضع الصورة الملتقطة من الباي كصورة معتمدة للفحص
+              _selectedImage = file;
             });
 
-            // 4. تشغيل خوارزميات الفحص والتحليل المختارة بالـ UI على صورة الرازبري باي الملتقطة
             List<int> imageBytes = await _selectedImage!.readAsBytes();
             String base64Image = base64Encode(imageBytes);
 
-            if (_currentMode == ScanMode.defect) {
-              double userConfidence = Hive.box(
-                'fabricBox',
-              ).get('aiConfidence', defaultValue: 35.0);
-
-              final result = await FabricApiService.runDefectDetection(
-                base64Image: base64Image,
-                confidenceThreshold: userConfidence,
-              );
-
-              setState(() {
-                imgWidth = result['imgWidth'];
-                imgHeight = result['imgHeight'];
-                predictionsList = result['predictions'];
-                fabricItems = List<FabricItem>.from(result['fabricItems']);
-
-                if (predictionsList.isNotEmpty) {
-                  HapticFeedback.heavyImpact();
-                  finalResultToReturn = {
-                    'isDefective': true,
-                    'image': _selectedImage,
-                    'defects': result['defectNames'].toSet().toList().join(
-                      ', ',
-                    ),
-                    'detailedDefects': result['detailedDefects'],
-                    'time': DateTime.now(),
-                    'isMistake': false,
-                    'mistakeNote': '',
-                  };
-                } else {
-                  _setPerfectFabric();
-                }
-              });
-            } else if (_currentMode == ScanMode.fabricType) {
-              final bestMatch = await FabricApiService.runFabricTypeDetection(
-                base64Image: base64Image,
-              );
-              HapticFeedback.lightImpact();
-              setState(() {
-                fabricItems.add(
-                  FabricItem(
-                    name: "MATERIAL: $bestMatch",
-                    confidence: 0.99,
-                    isDefect: false,
-                  ),
-                );
-                finalResultToReturn = {
-                  'isDefective': false,
-                  'image': _selectedImage,
-                  'defects': "Type: $bestMatch",
-                  'detailedDefects': [
-                    {
-                      'name': 'Identified by ChatGPT as $bestMatch',
-                      'confidence': 0.99,
-                    },
-                  ],
-                  'time': DateTime.now(),
-                  'isMistake': false,
-                  'mistakeNote': '',
-                };
-              });
-            } else if (_currentMode == ScanMode.authenticity) {
-              final result = await FabricApiService.runFabricAuthenticityCheck(
-                base64Image: base64Image,
-              );
-              HapticFeedback.lightImpact();
-              String verdict = result['verdict'] ?? "UNKNOWN";
-              String explanation = result['explanation'] ?? "لا تتوفر تفاصيل.";
-
-              setState(() {
-                _authenticityVerdict = verdict;
-                _authenticityExplanation = explanation;
-                bool isFake =
-                    verdict.contains("LOW QUALITY") ||
-                    verdict.contains("COUNTERFEIT");
-
-                fabricItems.add(
-                  FabricItem(name: verdict, confidence: 0.99, isDefect: isFake),
-                );
-                finalResultToReturn = {
-                  'isDefective': isFake,
-                  'image': _selectedImage,
-                  'defects': "Quality: $verdict",
-                  'detailedDefects': [
-                    {'name': verdict, 'confidence': 0.99},
-                  ],
-                  'time': DateTime.now(),
-                  'isMistake': false,
-                  'mistakeNote': '',
-                };
-              });
-            }
+            await _processFabricAnalysis(base64Image);
           } else {
             throw Exception("Failed to download captured image from Pi.");
           }
@@ -313,6 +230,112 @@ class _ResultPageState extends State<ResultPage> {
       );
     } finally {
       setState(() => isLoading = false);
+    }
+  }
+
+  // دالة موحدة لمعالجة تحليل المنسوجات بناءً على النمط النشط
+  Future<void> _processFabricAnalysis(String base64Image) async {
+    if (_currentMode == ScanMode.defect) {
+      double userConfidence = Hive.box(
+        'fabricBox',
+      ).get('aiConfidence', defaultValue: 35.0);
+
+      final result = await FabricApiService.runDefectDetection(
+        base64Image: base64Image,
+        confidenceThreshold: userConfidence,
+      );
+
+      setState(() {
+        imgWidth = result['imgWidth'];
+        imgHeight = result['imgHeight'];
+        predictionsList = result['predictions'];
+        fabricItems = List<FabricItem>.from(result['fabricItems']);
+
+        if (predictionsList.isNotEmpty) {
+          HapticFeedback.heavyImpact();
+          finalResultToReturn = {
+            'isDefective': true,
+            'image': _selectedImage,
+            'defects': result['defectNames'].toSet().toList().join(', '),
+            'detailedDefects': result['detailedDefects'],
+            'time': DateTime.now(),
+            'isMistake': false,
+            'mistakeNote': '',
+          };
+        } else {
+          _setPerfectFabric();
+        }
+      });
+    } else if (_currentMode == ScanMode.fabricType) {
+      final typeData = await FabricApiService.runFabricTypeDetection(
+        base64Image: base64Image,
+      );
+      HapticFeedback.lightImpact();
+      setState(() {
+        _fabricTypeDetails = typeData;
+        String mainType = typeData['fabric_type'] ?? 'Unknown';
+
+        fabricItems.add(
+          FabricItem(
+            name: "نوع القماش: $mainType",
+            confidence: 0.99,
+            isDefect: false,
+          ),
+        );
+
+        finalResultToReturn = {
+          'isDefective': false,
+          'image': _selectedImage,
+          'defects': "النوع: $mainType",
+          'detailedDefects': [
+            {'name': 'التحليل الذكي للقماش: $mainType', 'confidence': 0.99},
+          ],
+          'time': DateTime.now(),
+          'isMistake': false,
+          'mistakeNote': '',
+        };
+      });
+    } else if (_currentMode == ScanMode.authenticity) {
+      final result = await FabricApiService.runFabricAuthenticityCheck(
+        base64Image: base64Image,
+      );
+      HapticFeedback.lightImpact();
+
+      setState(() {
+        _authenticityVerdict = result['verdict'] ?? "UNKNOWN";
+        _authenticityExplanation = result['explanation'] ?? "لا تتوفر تفاصيل.";
+        _authenticityScore = result['quality_score'] != null
+            ? int.tryParse(result['quality_score'].toString()) ?? 75
+            : 75;
+        _authenticityIndicators = List<String>.from(result['indicators'] ?? []);
+
+        bool isLowQuality =
+            _authenticityVerdict!.contains("LOW QUALITY") ||
+            _authenticityVerdict!.contains("COUNTERFEIT");
+
+        fabricItems.add(
+          FabricItem(
+            name: "التقييم البصري: $_authenticityVerdict",
+            confidence: (_authenticityScore ?? 100) / 100.0,
+            isDefect: isLowQuality,
+          ),
+        );
+
+        finalResultToReturn = {
+          'isDefective': isLowQuality,
+          'image': _selectedImage,
+          'defects': "الجودة: $_authenticityVerdict",
+          'detailedDefects': [
+            {
+              'name': _authenticityVerdict!,
+              'confidence': (_authenticityScore ?? 100) / 100.0,
+            },
+          ],
+          'time': DateTime.now(),
+          'isMistake': false,
+          'mistakeNote': '',
+        };
+      });
     }
   }
 
@@ -356,13 +379,12 @@ class _ResultPageState extends State<ResultPage> {
                   _scanImage(ImageSource.gallery);
                 },
               ),
-              // 🎥 الخيار الثالث الذهبي والمبتكر لتشغيل كاميرا الرازبري باي من الهاتف مباشرة
               ListTile(
                 leading: const Icon(Icons.videocam, color: Colors.green),
                 title: const Text('Raspberry Pi Camera (Hardware)'),
                 onTap: () {
                   Navigator.pop(context);
-                  _scanImageFromPi(); // تشغيل دالة الاتصال بالباي وسحب الصورة
+                  _scanImageFromPi();
                 },
               ),
             ],
@@ -412,141 +434,17 @@ class _ResultPageState extends State<ResultPage> {
         _nameController.clear();
         _showBoundingBoxes = false;
         _isMistakeReported = false;
+        _fabricTypeDetails = null;
         _authenticityVerdict = null;
         _authenticityExplanation = null;
+        _authenticityScore = null;
+        _authenticityIndicators.clear();
       });
 
       List<int> imageBytes = await _selectedImage!.readAsBytes();
       String base64Image = base64Encode(imageBytes);
 
-      if (_currentMode == ScanMode.defect) {
-        double userConfidence = Hive.box(
-          'fabricBox',
-        ).get('aiConfidence', defaultValue: 35.0);
-
-        final result = await FabricApiService.runDefectDetection(
-          base64Image: base64Image,
-          confidenceThreshold: userConfidence,
-        );
-
-        setState(() {
-          imgWidth = result['imgWidth'];
-          imgHeight = result['imgHeight'];
-          predictionsList = result['predictions'];
-          fabricItems = List<FabricItem>.from(result['fabricItems']);
-
-          if (predictionsList.isNotEmpty) {
-            HapticFeedback.heavyImpact();
-            finalResultToReturn = {
-              'isDefective': true,
-              'image': _selectedImage,
-              'defects': result['defectNames'].toSet().toList().join(', '),
-              'detailedDefects': result['detailedDefects'],
-              'time': DateTime.now(),
-              'isMistake': false,
-              'mistakeNote': '',
-            };
-
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  '⚠️ Alert: Detected defects (${result['defectNames'].toSet().toList().join(', ')})',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                backgroundColor: Colors.redAccent,
-                duration: const Duration(seconds: 4),
-              ),
-            );
-          } else {
-            _setPerfectFabric();
-          }
-        });
-      } else if (_currentMode == ScanMode.fabricType) {
-        final bestMatch = await FabricApiService.runFabricTypeDetection(
-          base64Image: base64Image,
-        );
-
-        HapticFeedback.lightImpact();
-        setState(() {
-          fabricItems.add(
-            FabricItem(
-              name: "MATERIAL: $bestMatch",
-              confidence: 0.99,
-              isDefect: false,
-            ),
-          );
-
-          finalResultToReturn = {
-            'isDefective': false,
-            'image': _selectedImage,
-            'defects': "Type: $bestMatch",
-            'detailedDefects': [
-              {
-                'name': 'Identified by ChatGPT as $bestMatch',
-                'confidence': 0.99,
-              },
-            ],
-            'time': DateTime.now(),
-            'isMistake': false,
-            'mistakeNote': '',
-          };
-        });
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '🧵 Fabric identified as: $bestMatch',
-              style: const TextStyle(fontWeight: FontWeight.bold),
-            ),
-            backgroundColor: Colors.blueAccent,
-            duration: const Duration(seconds: 4),
-          ),
-        );
-      } else if (_currentMode == ScanMode.authenticity) {
-        final result = await FabricApiService.runFabricAuthenticityCheck(
-          base64Image: base64Image,
-        );
-
-        HapticFeedback.lightImpact();
-        String verdict = result['verdict'] ?? "UNKNOWN";
-        String explanation = result['explanation'] ?? "لا تتوفر تفاصيل.";
-
-        setState(() {
-          _authenticityVerdict = verdict;
-          _authenticityExplanation = explanation;
-
-          bool isFake =
-              verdict.contains("LOW QUALITY") ||
-              verdict.contains("COUNTERFEIT");
-
-          fabricItems.add(
-            FabricItem(name: verdict, confidence: 0.99, isDefect: isFake),
-          );
-
-          finalResultToReturn = {
-            'isDefective': isFake,
-            'image': _selectedImage,
-            'defects': "Quality: $verdict",
-            'detailedDefects': [
-              {'name': verdict, 'confidence': 0.99},
-            ],
-            'time': DateTime.now(),
-            'isMistake': false,
-            'mistakeNote': '',
-          };
-        });
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '🔒 Quality Scan Complete: $verdict',
-              style: const TextStyle(fontWeight: FontWeight.bold),
-            ),
-            backgroundColor: Colors.green,
-            duration: const Duration(seconds: 4),
-          ),
-        );
-      }
+      await _processFabricAnalysis(base64Image);
     } catch (e) {
       print("SCAN ERROR: $e");
       ScaffoldMessenger.of(context).showSnackBar(
@@ -647,12 +545,10 @@ class _ResultPageState extends State<ResultPage> {
 
   Future<void> _submitMistake(String note) async {
     try {
-      // 1. حفظ الصورة بشكل دائم في مجلد التطبيق لكي لا تُمسح من الملفات المؤقتة
       final appDir = await getApplicationDocumentsDirectory();
       final fileName = "flagged_${DateTime.now().millisecondsSinceEpoch}.jpg";
       final savedImage = await _selectedImage!.copy('${appDir.path}/$fileName');
 
-      // 2. فتح كرت الـ Hive وتخزين تفاصيل الخطأ بداخل قائمة الأخطاء المخصصة
       final box = Hive.box('fabricBox');
       List flaggedList = box.get('flaggedMistakes', defaultValue: []);
 
@@ -693,6 +589,248 @@ class _ResultPageState extends State<ResultPage> {
           : 'Unknown Fabric';
     }
     Navigator.of(context).pop(finalResultToReturn);
+  }
+
+  // ويدجت لبناء بطاقات تفصيلية عن نوع القماش بطريقة احترافية
+  Widget _buildFabricTypeDetailsCard() {
+    if (_fabricTypeDetails == null) return const SizedBox();
+
+    String title = _fabricTypeDetails!['fabric_type'] ?? 'Unknown';
+    String comp = _fabricTypeDetails!['composition'] ?? 'غير محدد';
+    String txt = _fabricTypeDetails!['texture'] ?? 'غير محدد';
+    List uses = _fabricTypeDetails!['best_uses'] ?? [];
+    List care = _fabricTypeDetails!['care_instructions'] ?? [];
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.blue[50],
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.blue.shade200, width: 1.5),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.texture, color: Colors.blue, size: 28),
+              const SizedBox(width: 8),
+              Text(
+                "تحليل نوع النسيج: $title",
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.blue,
+                ),
+              ),
+            ],
+          ),
+          const Divider(height: 20, color: Colors.blueAccent),
+
+          _buildInfoRow("التركيب المقدر:", comp, Icons.analytics),
+          _buildInfoRow("الملمس المتوقع:", txt, Icons.touch_app),
+
+          if (uses.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            const Text(
+              "الاستخدامات المفضلة:",
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+            ),
+            Wrap(
+              spacing: 6,
+              children: uses
+                  .map(
+                    (u) => Chip(
+                      label: Text(
+                        u.toString(),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      backgroundColor: Colors.blue.shade100,
+                      padding: EdgeInsets.zero,
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
+
+          if (care.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            const Text(
+              "نصائح العناية والغسيل:",
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+            ),
+            const SizedBox(height: 4),
+            ...care
+                .map(
+                  (c) => Row(
+                    children: [
+                      const Icon(
+                        Icons.check_circle_outline,
+                        size: 16,
+                        color: Colors.green,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          c.toString(),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+                .toList(),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInfoRow(String label, String value, IconData icon) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 16, color: Colors.blueGrey),
+          const SizedBox(width: 6),
+          Text(
+            "$label ",
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+          ),
+          Expanded(child: Text(value, style: const TextStyle(fontSize: 13))),
+        ],
+      ),
+    );
+  }
+
+  // جواز سفر الجودة - تصميم مقنع يعتمد على النقاط والمؤشرات
+  Widget _buildAuthenticityPassportCard() {
+    if (_authenticityVerdict == null) return const SizedBox();
+
+    bool isPremium = _authenticityVerdict!.contains("PREMIUM");
+    bool isStandard = _authenticityVerdict!.contains("STANDARD");
+    Color themeColor = isPremium
+        ? Colors
+              .teal // تم التغيير إلى Teal ليعطي طابعاً فاخراً ومقنعاً للجودة العالية
+        : (isStandard ? Colors.blue : Colors.orange.shade700);
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: themeColor.withOpacity(0.06),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: themeColor.withOpacity(0.4), width: 1.5),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.verified_user, color: themeColor, size: 28),
+                  const SizedBox(width: 8),
+                  const Text(
+                    "تقرير مطابقة النسيج والجودة",
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: themeColor,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Text(
+                  "${_authenticityScore ?? 75}%",
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          Text(
+            _authenticityVerdict!,
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w900,
+              color: themeColor,
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          // عرض تفصيلي للمؤشرات البصرية المكتشفة
+          if (_authenticityIndicators.isNotEmpty) ...[
+            const Text(
+              "الملاحظات البصرية وعوامل التقييم:",
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: Colors.blueGrey,
+              ),
+            ),
+            const SizedBox(height: 4),
+            ..._authenticityIndicators
+                .map(
+                  (ind) => Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        Icon(Icons.lens, size: 8, color: themeColor),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            ind,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+                .toList(),
+            const SizedBox(height: 10),
+          ],
+
+          const Divider(height: 10),
+          const SizedBox(height: 4),
+          const Text(
+            "التحليل البصري الدقيق:",
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: Colors.blueGrey,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            _authenticityExplanation!,
+            style: const TextStyle(
+              fontSize: 13,
+              height: 1.4,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildLiveCameraWithBoxes() {
@@ -799,11 +937,6 @@ class _ResultPageState extends State<ResultPage> {
 
   @override
   Widget build(BuildContext context) {
-    bool isFake =
-        _authenticityVerdict != null &&
-        (_authenticityVerdict!.contains("LOW QUALITY") ||
-            _authenticityVerdict!.contains("COUNTERFEIT"));
-
     return Scaffold(
       backgroundColor: Colors.grey[100],
       appBar: AppBar(
@@ -817,13 +950,9 @@ class _ResultPageState extends State<ResultPage> {
           'Scan Fabric',
           style: TextStyle(color: Colors.black, fontWeight: FontWeight.w600),
         ),
-        // 🟢 الزر الجديد المخصص في أعلى اليمين للانتقال الفوري لصفحة أخطاء الموديل وسلة إعادة التدريب
         actions: [
           IconButton(
-            icon: const Icon(
-              Icons.model_training,
-              color: Colors.green,
-            ), // أيقونة خضراء ذكية لتدريب الموديل
+            icon: const Icon(Icons.model_training, color: Colors.green),
             tooltip: "Model Retraining Pool",
             onPressed: () {
               Navigator.push(
@@ -834,7 +963,7 @@ class _ResultPageState extends State<ResultPage> {
               );
             },
           ),
-          const SizedBox(width: 8), // مسافة تباعد بسيطة
+          const SizedBox(width: 8),
         ],
       ),
       body: SingleChildScrollView(
@@ -880,6 +1009,8 @@ class _ResultPageState extends State<ResultPage> {
                   _isLiveScanning
                       ? _buildLiveCameraWithBoxes()
                       : FabricImagePreview(
+                          // التعديل هنا: إضافة الـ Key لإجبار الويدجت على عرض الصورة الجديدة دائماً عند تغير مسارها
+                          key: ValueKey(_selectedImage?.path ?? 'no_image'),
                           selectedImage: _selectedImage,
                           showBoundingBoxes: _showBoundingBoxes,
                           predictionsList: predictionsList,
@@ -891,64 +1022,15 @@ class _ResultPageState extends State<ResultPage> {
                         ),
                   const SizedBox(height: 16),
 
+                  // عرض الموديل الثاني (نوع القماش المفصل)
+                  if (_fabricTypeDetails != null &&
+                      _currentMode == ScanMode.fabricType)
+                    _buildFabricTypeDetailsCard(),
+
+                  // عرض الموديل الثالث (أصالة وجودة القماش المطور)
                   if (_authenticityVerdict != null &&
-                      _authenticityExplanation != null) ...[
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: isFake ? Colors.orange[50] : Colors.green[50],
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: isFake ? Colors.orange : Colors.green,
-                          width: 1.5,
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                isFake ? Icons.gpp_bad : Icons.verified,
-                                color: isFake
-                                    ? Colors.orange[800]
-                                    : Colors.green[800],
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                _authenticityVerdict!,
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold,
-                                  color: isFake
-                                      ? Colors.orange[900]
-                                      : Colors.green[900],
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          const Divider(color: Colors.black12, height: 1),
-                          const SizedBox(height: 10),
-                          Text(
-                            _authenticityExplanation!,
-                            textAlign:
-                                Navigator.of(context).widget is Directionality
-                                ? TextAlign.right
-                                : null,
-                            style: TextStyle(
-                              fontSize: 14,
-                              height: 1.4,
-                              fontWeight: FontWeight.w500,
-                              color: Colors.grey[800],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                  ],
+                      _currentMode == ScanMode.authenticity)
+                    _buildAuthenticityPassportCard(),
 
                   if (finalResultToReturn != null &&
                       predictionsList.isNotEmpty &&
@@ -1006,7 +1088,6 @@ class _ResultPageState extends State<ResultPage> {
                   ],
                   Row(
                     children: [
-                      // 1. زر الفحص التقليدي أو إعادة الفحص (Retake) - مخفي أثناء البث الحي
                       if (!_isLiveScanning)
                         Expanded(
                           child: ElevatedButton.icon(
@@ -1044,7 +1125,7 @@ class _ResultPageState extends State<ResultPage> {
                                 : Text(
                                     finalResultToReturn == null
                                         ? 'Scan Image'
-                                        : 'Retake', // يظهر كـ Retake بعد التقاط الصورة
+                                        : 'Retake',
                                     style: const TextStyle(
                                       fontWeight: FontWeight.bold,
                                       fontSize: 13,
@@ -1053,13 +1134,11 @@ class _ResultPageState extends State<ResultPage> {
                           ),
                         ),
 
-                      // مسافة تباعد بين الأزرار تظهر فقط قبل التقاط الصورة في وضع العيوب
                       if (!_isLiveScanning &&
                           _currentMode == ScanMode.defect &&
                           finalResultToReturn == null)
                         const SizedBox(width: 10),
 
-                      // 2. 🎥 زر البث الحي المباشر (يظهر فقط في وضع كشف العيوب Defects وقبل التقاط الصورة!)
                       if (_currentMode == ScanMode.defect &&
                           finalResultToReturn == null)
                         Expanded(
@@ -1088,7 +1167,6 @@ class _ResultPageState extends State<ResultPage> {
                           ),
                         ),
 
-                      // 3. أزرار الحفظ وعرض السجل بعد التقاط الصورة وفحصها بنجاح (تظهر متناسقة ومتساوية المساحة 50/50 مع زر Retake)
                       if (finalResultToReturn != null && !_isLiveScanning) ...[
                         const SizedBox(width: 10),
                         Expanded(
